@@ -1,9 +1,13 @@
 package ru.primekey
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.*
 import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
 import android.text.InputType
 import android.view.*
 import android.view.inputmethod.EditorInfo
@@ -14,16 +18,89 @@ val COLORS = intArrayOf(0xFFC4A1FF.toInt(), 0xFFFF9ECF.toInt(), 0xFF7FE7D4.toInt
 
 class Keyboard : InputMethodService() {
     private var keys: KeysView? = null
+    private val words = HashMap<String, Words>()
+    private var secret = false
+    private var undo: Pair<String, String>? = null // что напечатал, на что заменили
+    private val clip by lazy { getSystemService(ClipboardManager::class.java) }
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { saveClip() }
+    private val prefs by lazy { getSharedPreferences("s", Context.MODE_PRIVATE) }
+
+    override fun onCreate() {
+        super.onCreate()
+        clip.addPrimaryClipChangedListener(clipListener)
+        Thread {
+            for (l in listOf("ru", "en")) try {
+                val w = Words(this, l)
+                Handler(Looper.getMainLooper()).post { words[l] = w }
+            } catch (_: Exception) {}
+        }.start()
+    }
+    override fun onDestroy() {
+        clip.removePrimaryClipChangedListener(clipListener)
+        super.onDestroy()
+    }
+    private fun saveClip() {
+        val c = clip.primaryClip ?: return
+        if (c.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) return
+        val t = c.getItemAt(0)?.text?.toString()?.take(2000) ?: return
+        if (t.isBlank()) return
+        prefs.edit().putString("clips", JSONArray((listOf(t) + clips()).distinct().take(4)).toString()).apply()
+    }
+    fun clips(): List<String> {
+        val a = JSONArray(prefs.getString("clips", "[]"))
+        return List(a.length()) { a.getString(it) }
+    }
+    fun clearClips() { prefs.edit().remove("clips").apply() }
+
+    fun dict(ru: Boolean) = if (secret) null else words[if (ru) "ru" else "en"]
+    fun word(): String = currentInputConnection?.getTextBeforeCursor(40, 0)?.toString()
+        ?.takeLastWhile { it.isLetter() } ?: ""
+    private fun cased(src: String, w: String) =
+        if (src.firstOrNull()?.isUpperCase() == true) w.replaceFirstChar { it.uppercase() } else w
+    fun suggestions(ru: Boolean): List<String> {
+        val w = word()
+        if (w.isEmpty()) return emptyList()
+        return dict(ru)?.suggest(w.lowercase())?.map { cased(w, it) } ?: emptyList()
+    }
+    fun pick(s: String) {
+        val w = word()
+        currentInputConnection?.deleteSurroundingText(w.length, 0)
+        type("$s ")
+    }
+    /** Пробел или знак: сначала исправляем слово */
+    fun separator(s: String, ru: Boolean) {
+        val w = word()
+        val fix = if (w.isEmpty()) null else dict(ru)?.correction(w.lowercase())?.let { cased(w, it) }
+        if (fix != null) {
+            currentInputConnection?.deleteSurroundingText(w.length, 0)
+            type(fix + s)
+            undo = w + s to fix + s
+        } else type(s)
+    }
+    fun backspace() {
+        val u = undo
+        undo = null
+        if (u != null && currentInputConnection?.getTextBeforeCursor(u.second.length, 0)?.toString() == u.second) {
+            currentInputConnection?.deleteSurroundingText(u.second.length, 0)
+            currentInputConnection?.commitText(u.first, 1)
+        } else delete()
+    }
+
     override fun onCreateInputView(): View = KeysView(this).also { keys = it }
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         val cls = info.inputType and InputType.TYPE_MASK_CLASS
+        val v = info.inputType and InputType.TYPE_MASK_VARIATION
+        secret = cls == InputType.TYPE_CLASS_TEXT && (v == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            v == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || v == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
+        undo = null
+        saveClip()
         keys?.start(cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE, !restarting)
     }
     override fun onFinishInputView(finishing: Boolean) {
         keys?.stop()
         Updater.auto(this)
     }
-    fun type(s: String) { currentInputConnection?.commitText(s, 1) }
+    fun type(s: String) { undo = null; currentInputConnection?.commitText(s, 1) }
     fun delete() = sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
     fun enter() { if (!sendDefaultEditorAction(true)) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) }
 }
@@ -61,9 +138,13 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     private var slide = 0f
     private var appear = 1f
     private var last = 0L
+    private var hints = listOf<String>()
+    private var clipboard = false
+    private val refresh = Runnable { hints = ime.suggestions(ru); invalidate() }
+    private fun later() { removeCallbacks(refresh); postDelayed(refresh, 60) }
     private val head get() = 40 * d
     private val repeat = object : Runnable {
-        override fun run() { ime.delete(); postDelayed(this, 50) }
+        override fun run() { ime.delete(); later(); postDelayed(this, 50) }
     }
 
     override fun onAttachedToWindow() {
@@ -79,6 +160,9 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     fun start(numbers: Boolean, animate: Boolean) {
         stop()
         symbols = numbers
+        clipboard = false
+        hints = emptyList()
+        later()
         if (animate) appear = 0f
         reload()
     }
@@ -110,7 +194,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
             ru -> listOf("1234567890%", "@#№₽_&-+()/", "*\"':;!ъ?=…")
             else -> listOf("1234567890", "@#\$_&-+()", "*\"':;!?")
         }
-        rows = listOf(
+        rows = (if (symbols) emptyList() else listOf(chars("1234567890", ""))) + listOf(
             chars(set[0], alts[0]), chars(set[1], alts[1]),
             (if (symbols) emptyList() else listOf(Key("⇧", 1.3f))) + chars(set[2], alts[2]) + Key("⌫", 1.3f),
             listOf(Key(if (symbols) "АБВ" else "?123", 1.5f), Key("🌐"), Key(",", 1f, "?"),
@@ -121,7 +205,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     }
 
     override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(
-        MeasureSpec.getSize(w), (head + (keyH * 4 + 8 + lift) * d).toInt() + paddingBottom)
+        MeasureSpec.getSize(w), (head + (keyH * 4 + (if (symbols) 0f else 42f) + 8 + lift) * d).toInt() + paddingBottom)
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) = layoutKeys()
     override fun onApplyWindowInsets(i: WindowInsets): WindowInsets {
         @Suppress("DEPRECATION")
@@ -132,16 +216,20 @@ class KeysView(private val ime: Keyboard) : View(ime) {
 
     private fun layoutKeys() {
         if (width == 0) return
-        val max = rows.take(2).maxOf { it.size }.toFloat()
+        val max = if (ru && !symbols) 11f else 10f
+        var y = head
         rows.forEachIndexed { r, row ->
             val total = row.sumOf { it.weight.toDouble() }.toFloat()
             val unit = width / maxOf(total, max)
-            var x = (width - total * unit) / 2
-            val y = head + r * keyH * d
+            val digits = !symbols && r == 0
+            val u = if (digits) width / total else unit
+            var x = (width - total * u) / 2
+            val h = (if (digits) 42f else keyH) * d
             for (k in row) {
-                k.rect.set(x, y, x + k.weight * unit, y + keyH * d)
-                x += k.weight * unit
+                k.rect.set(x, y, x + k.weight * u, y + h)
+                x += k.weight * u
             }
+            y += h
         }
     }
 
@@ -170,6 +258,29 @@ class KeysView(private val ime: Keyboard) : View(ime) {
             0xFF121019.toInt(), blend(0xFF121019.toInt(), accent, 0.24f), Shader.TileMode.CLAMP)
         c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
         paint.shader = null
+
+        text(c, "📋", 24 * d, head / 2, 18f, if (clipboard) accent else Color.WHITE)
+        if (!clipboard) {
+            val cell = (width - 48 * d) / 3
+            hints.forEachIndexed { i, h ->
+                c.save()
+                c.clipRect(48 * d + i * cell, 0f, 48 * d + (i + 1) * cell, head)
+                text(c, h, 48 * d + (i + .5f) * cell, head / 2, 16f, if (i == 1) accent else Color.WHITE)
+                c.restore()
+            }
+        } else {
+            text(c, "Очистить", width - 48 * d, head / 2, 14f, accent)
+            val items = ime.clips()
+            val h = (height - paddingBottom - head) / 4
+            if (items.isEmpty()) text(c, "Буфер пуст", width / 2f, head + h, 16f, Color.GRAY)
+            items.forEachIndexed { i, item ->
+                paint.color = 0x22FFFFFF
+                c.drawRoundRect(8 * d, head + i * h + 4 * d, width - 8 * d, head + (i + 1) * h - 4 * d, 13 * d, 13 * d, paint)
+                val one = item.replace('\n', ' ')
+                text(c, if (one.length > 34) one.take(34) + "…" else one, width / 2f, head + (i + .5f) * h, 15f, Color.WHITE)
+            }
+            return
+        }
 
         appear += (1f - appear) * ease
         slide -= slide * ease
@@ -222,7 +333,10 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 touches.values.toList().forEach { finish(it) }
-                val k = rows.flatten().firstOrNull { it.rect.contains(e.getX(i), e.getY(i)) } ?: return true
+                val x = e.getX(i)
+                val y = e.getY(i)
+                if (y < head || clipboard) { panel(x, y); invalidate(); return true }
+                val k = hit(x, y) ?: return true
                 val t = Touch(k, e.getX(i))
                 touches[id] = t
                 if (prefs.getBoolean("vibro", true)) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -242,9 +356,37 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         return true
     }
 
+    private fun panel(x: Float, y: Float) {
+        if (y < head) {
+            if (x < 48 * d) clipboard = !clipboard
+            else if (clipboard) { if (x > width - 96 * d) ime.clearClips() }
+            else hints.getOrNull(((x - 48 * d) / ((width - 48 * d) / 3)).toInt())?.let { ime.pick(it); later() }
+        } else {
+            val h = (height - paddingBottom - head) / 4
+            ime.clips().getOrNull(((y - head) / h).toInt())?.let { ime.type(it); clipboard = false; later() }
+        }
+    }
+
+    /** Как на iPhone: у границы букв выбираем ту, что продолжает слово */
+    private fun hit(x: Float, y: Float): Key? {
+        val all = rows.flatten()
+        val k = all.firstOrNull { it.rect.contains(x, y) } ?: return null
+        val dict = ime.dict(ru) ?: return k
+        if (symbols || k.label.length != 1 || !k.label[0].isLetter()) return k
+        val w = ime.word().lowercase()
+        if (w.isEmpty()) return k
+        val size = k.rect.width()
+        if (abs(x - k.rect.centerX()) < size * 0.25f && abs(y - k.rect.centerY()) < k.rect.height() * 0.25f) return k
+        return all.filter { it.label.length == 1 && it.label[0].isLetter() }.maxByOrNull {
+            val dx = (x - it.rect.centerX()) / size
+            val dy = (y - it.rect.centerY()) / k.rect.height()
+            dict.chance(w + it.label) * 0.35f - (dx * dx + dy * dy) * 6f
+        }
+    }
+
     private fun down(t: Touch) {
         when (t.key.label) {
-            "⌫" -> { ime.delete(); postDelayed(repeat, 400) }
+            "⌫" -> { ime.backspace(); later(); postDelayed(repeat, 400) }
             "⇧" -> {
                 val now = System.currentTimeMillis()
                 shift = if (shift == 1 && now - lastShift < 350) 2 else if (shift == 0) 1 else 0
@@ -271,9 +413,11 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         when (t.key.label) {
             "⌫", "⇧" -> {}
             "↵" -> ime.enter()
-            " " -> if (abs(t.dx) > 40 * d) language(if (t.dx < 0) 1f else -1f) else ime.type(" ")
+            " " -> if (abs(t.dx) > 40 * d) language(if (t.dx < 0) 1f else -1f) else { ime.separator(" ", ru); later() }
             else -> {
-                ime.type(if (t.long) t.key.alt!! else shown(t.key))
+                val out = if (t.long) t.key.alt!! else shown(t.key)
+                if (out in listOf(",", ".", "?", "!")) ime.separator(out, ru) else ime.type(out)
+                later()
                 if (shift == 1) shift = 0
             }
         }
@@ -283,6 +427,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         ru = !ru
         symbols = false
         slide = from
+        hints = emptyList()
         build()
     }
 }
