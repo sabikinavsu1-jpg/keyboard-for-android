@@ -8,6 +8,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Unpack zip
+        run: |
+          shopt -s nullglob dotglob
+          zips=(*.zip)
+          [ ${#zips[@]} -eq 0 ] && exit 0
+          for z in *.zip; do
+            t=$(mktemp -d)
+            unzip -oq "$z" -d "$t"
+            top=("$t"/*)
+            src="$t"
+            if [ ${#top[@]} -eq 1 ] && [ -d "${top[0]}" ] && [ "${top[0]##*/}" != app ]; then src="${top[0]}"; fi
+            rm -rf "$src/.github" "$src/.git"
+            rm -f "$src"/KEY*.txt "$src"/*.p12
+            cp -a "$src"/. .
+            rm "$z"
+          done
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add -A
+          git commit -m "Unpack zip" && git push
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
