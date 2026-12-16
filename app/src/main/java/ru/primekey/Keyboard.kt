@@ -108,7 +108,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         val alts = when {
             symbols -> listOf("", "", "")
             ru -> listOf("1234567890%", "@#№₽_&-+()/", "*\"':;!ъ?=…")
-            else -> listOf("1234567890", "@#$_&-+()", "*\"':;!?")
+            else -> listOf("1234567890", "@#\$_&-+()", "*\"':;!?")
         }
         rows = listOf(
             chars(set[0], alts[0]), chars(set[1], alts[1]),
