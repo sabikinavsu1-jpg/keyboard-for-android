@@ -8,23 +8,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack zip
-        run: |
-          shopt -s nullglob
-          zips=(*.zip)
-          [ ${#zips[@]} -eq 0 ] && exit 0
-          for z in "${zips[@]}"; do
-            tmp=$(mktemp -d)
-            unzip -oq "$z" -d "$tmp"
-            rm -rf "$tmp/.github" "$tmp/КЛЮЧ.txt"
-            cp -a "$tmp/." .
-            rm "$z"
-          done
-          git config user.name github-actions
-          git config user.email github-actions@github.com
-          git add -A
-          git commit -m "Обновление из zip"
-          git push
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
@@ -34,7 +17,9 @@ jobs:
           KEY_PASS: ${{ secrets.KEY_PASS }}
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > release.p12
+          printf %s "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > release.p12
+          export KEY_PASS="$(printf %s "$KEY_PASS" | tr -d ' \r\n')"
+          keytool -list -storetype pkcs12 -keystore release.p12 -storepass "$KEY_PASS" -alias aura || { echo "::error::Секреты KEYSTORE_B64 / KEY_PASS вставлены неверно"; exit 1; }
           gradle assembleRelease
           cp app/build/outputs/apk/release/app-release.apk AuraKey.apk
       - name: Release
