@@ -76,22 +76,46 @@ class Words(c: Context, lang: String) {
         return d[a.length][b.length]
     }
 
+    /**
+     * Кандидаты на исправление.
+     * Умнее: исключаем само введённое слово, расширяем порог для коротких слов,
+     * ранжируем по частоте с учётом «стоимости» правки и не отдаём явно плохие варианты.
+     */
     private fun fixes(w: String): List<String> {
         if (w.length < 2) return emptyList()
-        val firsts = (near[w[0]] ?: "") + w[0] + w[1]
-        val limit = if (w.length < 5) 1f else 1.7f
-        return firsts.toSet().flatMap { byFirst[it] ?: emptyList() }
-            .filter { kotlin.math.abs(it.length - w.length) <= 1 }
-            .mapNotNull { val k = cost(w, it); if (k <= limit) it to ln(freq.getValue(it) + 1f) - k * 6 else null }
-            .sortedByDescending { it.second }.take(3).map { it.first }
+        val firsts = ((near[w[0]] ?: "") + w[0] + w[1]).toSet()
+        val limit = if (w.length < 5) 1.35f else 1.9f
+        return firsts.asSequence()
+            .flatMap { byFirst[it] ?: emptyList() }
+            .filter { it != w && kotlin.math.abs(it.length - w.length) <= 1 }
+            .mapNotNull { cand ->
+                val k = cost(w, cand)
+                if (k <= limit) cand to (ln(freq.getValue(cand) + 1f) - k * 6f) else null
+            }
+            .sortedByDescending { it.second }
+            .take(3)
+            .map { it.first }
+            .toList()
     }
 
     fun correction(w: String): String? = if (known(w)) null else fixes(w).firstOrNull()
 
+    /**
+     * Подсказки над клавиатурой.
+     * Умнее: неизвестное слово больше не показывается «подсказкой» само по себе —
+     * вместо этого сразу видны реальные исправления и частые продолжения.
+     */
     fun suggest(w: String): List<String> {
-        val long = (byFirst[w[0]] ?: emptyList()).filter { it.length > w.length && it.startsWith(w) }
-            .sortedByDescending { freq[it] }.take(3)
-        val first = if (known(w)) long else fixes(w) + long
-        return (listOf(w) + first).distinct().take(3)
+        if (w.isEmpty()) return emptyList()
+        val completions = (byFirst[w[0]] ?: emptyList())
+            .asSequence()
+            .filter { it.length > w.length && it.startsWith(w) }
+            .sortedByDescending { freq[it] ?: 0 }
+            .take(5)
+            .toList()
+        val out = LinkedHashSet<String>()
+        if (known(w)) out.add(w) else out.addAll(fixes(w))
+        out.addAll(completions)
+        return out.take(3).toList()
     }
 }

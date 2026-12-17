@@ -19,6 +19,15 @@ class MainActivity : Activity() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun shape(color: Int, radius: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
 
+    private fun gradient(top: Int, bottom: Int) =
+        GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(top, bottom)).apply { cornerRadius = 0f }
+
+    private fun accentLine(radius: Int, alpha: Int) = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF241F33.toInt(), 0xFF1B1726.toInt())).apply {
+        cornerRadius = dp(radius).toFloat()
+        setStroke(dp(1), (accent and 0x00FFFFFF) or (alpha shl 24))
+    }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         draw()
@@ -31,8 +40,8 @@ class MainActivity : Activity() {
 
     private fun card(root: LinearLayout, title: String) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = shape(0xFF1E1A29.toInt(), 22)
-        setPadding(dp(18), dp(12), dp(18), dp(14))
+        background = accentLine(22, 0x33)
+        setPadding(dp(18), dp(14), dp(18), dp(16))
         label(this, title, 13f, accent)
         root.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
     }
@@ -72,8 +81,8 @@ class MainActivity : Activity() {
 
     private fun draw() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(20), dp(16), dp(24)) }
-        label(root, "AuraKey", 34f, accent)
-        label(root, "версия ${BuildConfig.VERSION_NAME}", 13f, Color.GRAY)
+        label(root, "AuraKey", 36f, accent)
+        label(root, "умная клавиатура · ${BuildConfig.VERSION_NAME}", 13f, Color.GRAY)
 
         val test = card(root, "ПРОВЕРКА")
         test.addView(EditText(this).apply { hint = "Нажми и печатай"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) })
@@ -118,7 +127,7 @@ class MainActivity : Activity() {
         button(setup, "Проверить обновление") { Updater.check(this, true) }
 
         setContentView(ScrollView(this).apply {
-            setBackgroundColor(0xFF121019.toInt())
+            background = gradient(0xFF1A1526.toInt(), 0xFF0D0B12.toInt())
             fitsSystemWindows = true
             addView(root)
         })
