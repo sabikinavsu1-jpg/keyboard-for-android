@@ -318,6 +318,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     private var mode = 0 // 0 клавиши, 1 буфер, 2 смайлы, 3 математика
     private var translating = false
     private var voice = false
+    private var theme = 0
     private var heard = ""
     private var level = 0f
     private var wave = 0f
@@ -397,7 +398,9 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         touches.clear()
     }
     private fun reload() {
-        accent = COLORS[prefs.getInt("color", 0)]
+        theme = prefs.getInt("theme", 0)
+        accent = if (theme == 0) COLORS[prefs.getInt("color", 0)]
+            else intArrayOf(0xFF39FF6A.toInt(), 0xFFBFE6FF.toInt(), 0xFFFF6A1F.toInt(), 0xFF00F0FF.toInt())[theme - 1]
         tau = 15f + prefs.getInt("smooth", 60) * 1.8f
         keyH = prefs.getInt("height", 54).toFloat()
         lift = prefs.getInt("lift", 0)
@@ -479,8 +482,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         val ease = 1f - exp(-dt / tau)
         var moving = false
 
-        paint.color = 0xFF17181C.toInt()
-        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+        drawScene(c)
         if (translating) {
             paint.color = 0xFF2A2B31.toInt()
             c.drawRoundRect(6 * d, 5 * d, width - 6 * d, bar - 3 * d, 14 * d, 14 * d, paint)
@@ -548,12 +550,24 @@ class KeysView(private val ime: Keyboard) : View(ime) {
             val strong = k.label == "↵" || (k.label == "⇧" && shift > 0)
             val special = k.label in listOf("⇧", "⌫", "?123", "АБВ", "🌐", ",", ".")
             val base = if (strong) accent else if (special) 0xFF282A31.toInt() else 0xFF3B3D46.toInt()
-            paint.color = 0xFF0B0C0E.toInt()
-            c.drawRoundRect(r.left, r.top + 2 * d, r.right, r.bottom + 2 * d, 9 * d, 9 * d, paint)
-            paint.color = blend(base, accent, k.glow * 0.75f)
-            c.drawRoundRect(r, 9 * d, 9 * d, paint)
+            val round = (if (theme == 1 || theme == 4) 4 else if (theme == 2) 14 else 9) * d
+            if (theme == 0) {
+                paint.color = 0xFF0B0C0E.toInt()
+                c.drawRoundRect(r.left, r.top + 2 * d, r.right, r.bottom + 2 * d, round, round, paint)
+            }
+            // в темах клавиши полупрозрачные, чтобы было видно анимацию
+            val fill = if (theme == 0 || strong) base else tint(if (theme == 3) 0xFF3A1208.toInt() else 0xFF101820.toInt(), 185)
+            paint.color = blend(fill, accent, k.glow * 0.75f)
+            c.drawRoundRect(r, round, round, paint)
+            if (theme != 0) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = (1.2f + k.glow * 2) * d
+                paint.color = tint(if (theme == 4 && special) 0xFFFF2BD6.toInt() else accent, 110 + (145 * k.glow).toInt())
+                c.drawRoundRect(r, round, round, paint)
+                paint.style = Paint.Style.FILL
+            }
 
-            val ink = if (strong) 0xFF121019.toInt() else Color.WHITE
+            val ink = if (strong) 0xFF121019.toInt() else if (theme == 1) accent else Color.WHITE
             if (k.label == " ") {
                 c.save()
                 c.clipRect(r)
@@ -595,7 +609,67 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         c.restore()
         wave += ((if (voice) 1f else 0f) - wave) * ease
         if (voice || wave > 0.02f) { drawVoice(c); moving = true }
-        if (moving) postInvalidateOnAnimation()
+        if (moving) postInvalidateOnAnimation() else if (theme != 0 && isShown) postInvalidateDelayed(33)
+    }
+
+    private fun drawScene(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val time = (android.os.SystemClock.uptimeMillis() % 3_600_000L) / 1000f
+        fun part(v: Float) = v - kotlin.math.floor(v)
+        val colors = when (theme) {
+            1 -> 0xFF000000.toInt() to 0xFF031A0A.toInt()
+            2 -> 0xFF0A1424.toInt() to 0xFF27405F.toInt()
+            3 -> 0xFF120302.toInt() to 0xFF7A1A00.toInt()
+            4 -> 0xFF0B0320.toInt() to 0xFF2B0845.toInt()
+            else -> 0xFF17181C.toInt() to 0xFF17181C.toInt()
+        }
+        paint.shader = LinearGradient(0f, 0f, 0f, h, colors.first, colors.second, Shader.TileMode.CLAMP)
+        c.drawRect(0f, 0f, w, h, paint)
+        paint.shader = null
+        when (theme) {
+            1 -> for (col in 0 until 22) {
+                val head = part(col * 0.618f + time * (0.12f + part(col * 0.37f) * 0.25f)) * (h + 140 * d)
+                for (i in 0 until 9) {
+                    val ch = "01ABCDEF#$%<>"[(col * 7 + i * 3 + (time * 6).toInt()) % 13].toString()
+                    text(c, ch, (col + .5f) * w / 22, head - i * 15 * d, 12f, tint(accent, 200 - i * 22))
+                }
+            }
+            2 -> for (i in 0 until 80) {
+                val size = 1f + part(i * 0.731f) * 2.5f
+                val x = part(i * 0.618f) * w + kotlin.math.sin(time + i) * 10 * d
+                paint.color = tint(Color.WHITE, 70 + (size * 45).toInt())
+                c.drawCircle(x, part(i * 0.414f + time * size * 0.04f) * h, size * d, paint)
+            }
+            3 -> {
+                // пузыри лавы и летящие искры
+                for (i in 0 until 7) {
+                    paint.color = tint(0xFFFF4500.toInt(), 45)
+                    val x = part(i * 0.618f) * w + kotlin.math.sin(time * 0.7f + i) * 30 * d
+                    c.drawCircle(x, h + kotlin.math.sin(time * 0.9f + i * 2) * 30 * d, (35 + i * 7) * d, paint)
+                }
+                for (i in 0 until 45) {
+                    val life = part(i * 0.414f + time * (0.1f + part(i * 0.73f) * 0.2f))
+                    paint.color = tint(if (i % 3 == 0) 0xFFFFD23F.toInt() else accent, (255 * (1 - life)).toInt())
+                    c.drawCircle(part(i * 0.618f) * w + kotlin.math.sin(time * 2 + i) * 8 * d, h * (1 - life), (1.5f + i % 3) * d, paint)
+                }
+            }
+            4 -> {
+                // неоновая сетка, бегущая на зрителя, и луч сканера
+                paint.strokeWidth = 1.2f * d
+                val horizon = h * 0.3f
+                paint.color = tint(0xFFFF2BD6.toInt(), 110)
+                for (i in 0 until 10) {
+                    val p = part(i / 10f + time * 0.15f)
+                    val y = horizon + p * p * (h - horizon)
+                    c.drawLine(0f, y, w, y, paint)
+                }
+                for (i in -7..7) c.drawLine(w / 2 + i * w / 30, horizon, w / 2 + i * w / 5, h, paint)
+                paint.color = tint(accent, 60)
+                val scan = part(time * 0.3f) * h
+                c.drawRect(0f, scan, w, scan + 3 * d, paint)
+            }
+        }
     }
 
     /** Свои значки вместо эмодзи: 0 буфер, 1 смайл, 2 микрофон, 3 глобус */

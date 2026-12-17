@@ -89,6 +89,12 @@ class MainActivity : Activity() {
         }
         look.addView(line)
 
+        val themes = card(root, "ТЕМА")
+        listOf("Обычная", "Хакер", "Снег", "Лава", "Киберпанк").forEachIndexed { i, name ->
+            val mark = if (i == prefs.getInt("theme", 0)) "●  " else "○  "
+            button(themes, mark + name) { prefs.edit().putInt("theme", i).apply(); draw() }
+        }
+
         val feel = card(root, "ОЩУЩЕНИЯ")
         slider(feel, "Плавность", "smooth", 0, 100, 60, "%")
         slider(feel, "Долгое нажатие", "hold", 150, 600, 300, " мс")
