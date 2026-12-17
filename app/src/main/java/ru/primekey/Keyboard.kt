@@ -168,6 +168,37 @@ class Keyboard : InputMethodService() {
     fun stopListening() { speech?.stopListening() }
     fun cancelVoice() { speech?.cancel() }
 
+    private var plain = false // пароли, почта, адреса: ничего не менять
+    fun capsNeeded(): Boolean {
+        if (plain) return false
+        val t = tail(4)
+        return t.isEmpty() || t.endsWith("\n") || (t.endsWith(" ") && t.trimEnd().lastOrNull()?.let { it in ".!?…" } == true)
+    }
+    /** Запятая перед союзом и точка или вопрос по двойному пробелу */
+    private fun punctuate(s: String, w: String): Boolean {
+        if (plain) return false
+        val t = tail(200)
+        if (s == " " && w.isEmpty() && t.length > 1 && t.endsWith(" ") && t[t.length - 2].isLetterOrDigit()) {
+            val first = t.trimEnd().split('.', '!', '?', '\n').last().trim().substringBefore(' ').lowercase()
+            val mark = if (first in listOf("где", "когда", "почему", "зачем", "как", "кто", "сколько", "куда", "разве")) "?" else "."
+            erase(1)
+            type("$mark ")
+            undo = "  " to "$mark "
+            return true
+        }
+        if (w.lowercase() in listOf("а", "но", "чтобы", "если", "потому", "хотя", "который", "которая", "которое", "которые")) {
+            val before = t.dropLast(w.length)
+            val prev = before.trimEnd().takeLastWhile { it.isLetter() }.lowercase()
+            if (before.endsWith(" ") && prev.isNotEmpty() && prev !in listOf("и", "а", "но", "или", "не", "вот", "ну", "да", "только", "даже")) {
+                erase(w.length + 1)
+                type(", $w$s")
+                undo = " $w$s" to ", $w$s"
+                return true
+            }
+        }
+        return false
+    }
+
     fun dict(ru: Boolean) = if (secret) null else words[if (ru) "ru" else "en"]
     fun word(): String = tail(40).takeLastWhile { it.isLetter() }
     private fun cased(src: String, w: String) =
@@ -186,6 +217,7 @@ class Keyboard : InputMethodService() {
     /** Пробел или знак: сначала исправляем слово */
     fun separator(s: String, ru: Boolean) {
         val w = word()
+        if (punctuate(s, w)) return
         val fix = if (w.isEmpty()) null else dict(ru)?.correction(w.lowercase())?.let { cased(w, it) }
         if (fix != null) {
             erase(w.length)
@@ -204,7 +236,7 @@ class Keyboard : InputMethodService() {
             type(u.first)
             val typed = u.first.takeWhile { it.isLetter() }
             val ru = typed.any { it in 'а'..'я' || it in 'А'..'Я' }
-            repeat(2) { learn(typed, ru) }
+            if (typed.isNotEmpty()) repeat(2) { learn(typed, ru) }
         } else delete()
     }
 
@@ -212,6 +244,10 @@ class Keyboard : InputMethodService() {
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         val cls = info.inputType and InputType.TYPE_MASK_CLASS
         val v = info.inputType and InputType.TYPE_MASK_VARIATION
+        plain = cls != InputType.TYPE_CLASS_TEXT || v == InputType.TYPE_TEXT_VARIATION_URI ||
+            v == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || v == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+            v == InputType.TYPE_TEXT_VARIATION_PASSWORD || v == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            v == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
         secret = cls == InputType.TYPE_CLASS_TEXT && (v == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
             v == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || v == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
         undo = null
@@ -286,6 +322,19 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     private var level = 0f
     private var wave = 0f
     private val langs = listOf("en", "de", "fr", "es", "it", "tr", "uk", "zh")
+    private fun allEmoji(): List<String> {
+        val out = LinkedHashSet<String>(basic)
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            val ranges = listOf(0x1F600..0x1F64F, 0x1F910..0x1F9FF, 0x1F440..0x1F4FF, 0x1F300..0x1F43F,
+                0x1F500..0x1F5FF, 0x1F680..0x1F6FF, 0x2300..0x2B55)
+            for (range in ranges) for (cp in range) if (cp !in 0x1F3FB..0x1F3FF &&
+                android.icu.lang.UCharacter.hasBinaryProperty(cp, android.icu.lang.UProperty.EMOJI_PRESENTATION))
+                out.add(String(Character.toChars(cp)))
+        }
+        for (code in "RU KZ UA BY UZ KG TJ AM AZ GE US GB DE FR IT ES TR CN JP KR IN BR CA PL".split(" "))
+            out.add(code.map { String(Character.toChars(0x1F1E6 + (it - 'A'))) }.joinToString(""))
+        return out.filter { paint.hasGlyph(it) }
+    }
     private val math = ("+ − × ÷ = ≠ ≈ ± √ ∛ ² ³ ⁴ ⁿ ⁻ ¹ ₁ ₂ ₃ ₄ ₙ ½ ⅓ ¼ ¾ / ^ ( ) [ ] { } | < > ≤ ≥ ° ℃ ℉ % ‰ " +
         "π ∞ ∑ ∏ ∫ ∂ ∆ ∇ α β γ δ θ λ μ ρ σ φ ω Ω ∠ ⊥ ∥ △ ∼ ≅ → ⇒ ⇔ ↑ ↓ ∈ ∉ ⊂ ∪ ∩ ∅ ∀ ∃ ′ ″ · ⃗ sin cos tg ctg log ln lg lim").split(" ")
     private val grid get() = if (mode == 3) math else emoji
@@ -297,12 +346,19 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     private var dragged = false
     private var tracker: VelocityTracker? = null
     private val scroller = OverScroller(ime)
-    private val emoji = ("😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 😌 😔 " +
+    private val emoji by lazy { allEmoji() }
+    private val basic = ("😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 😌 😔 " +
         "😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🥵 🥶 🥴 😵 🤯 🤠 🥳 😎 🤓 🧐 😕 😟 🙁 😮 😯 😲 😳 🥺 😦 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 " +
         "😈 💀 💩 🤡 👻 👽 🤖 😺 🙈 🙉 🙊 👍 👎 👌 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ✋ 👋 💪 🙏 👏 🤝 👀 🔥 ✨ ⭐ 🎉 🎁 💯 ✅ ❌ ❗ ❓ 💤 " +
         "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💔 💕 💖 💘 🌹 🌸 🌞 🌙 ⚡ ❄️ 🍕 🍔 🍟 🍓 🍎 🍌 🎂 ☕ 🍺 🚗 ✈️ 🏠 📱 💻 🎮 🎧 ⚽ 🐶 🐱 🐻 🐼 🦊").split(" ")
-    private val punct = ".,?!:;…—«»()\"-@#"
-    private val refresh = Runnable { hints = ime.suggestions(ru); invalidate() }
+    private val punct = "&%+\"-:'@;/()#!,?"
+    private var autoShift = false
+    private val refresh = Runnable {
+        hints = ime.suggestions(ru)
+        if (ime.capsNeeded() && shift == 0) { shift = 1; autoShift = true }
+        else if (!ime.capsNeeded() && autoShift && shift == 1) { shift = 0; autoShift = false }
+        invalidate()
+    }
     private fun later() { removeCallbacks(refresh); postDelayed(refresh, 60) }
     private val bar get() = if (translating) 56 * d else 0f
     private val head get() = bar + 40 * d
@@ -458,7 +514,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
                     text(c, "✕", width - 32 * d, y + 26 * d, 16f, accent)
                 }
             } else grid.forEachIndexed { i, e ->
-                text(c, e, (i % 8 + .5f) * width / 8, (i / 8 + .5f) * 48 * d, if (mode == 3) 21f else 26f, Color.WHITE)
+                if ((i / 8 + 1) * 48 * d >= off && i / 8 * 48 * d <= off + height) text(c, e, (i % 8 + .5f) * width / 8, (i / 8 + .5f) * 48 * d, if (mode == 3) 21f else 26f, Color.WHITE)
             }
             c.restore()
             if (moving) postInvalidateOnAnimation()
@@ -514,13 +570,18 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         for (t in held) {
             val k = t.key
             if (k.label == "." && t.long) {
-                val w = width / 8f
+                val w = 36 * d
+                val left = punctLeft(k)
                 val y = k.rect.top - 96 * d
-                paint.color = 0xFF302A40.toInt()
-                c.drawRoundRect(0f, y, width.toFloat(), y + 96 * d, 16 * d, 16 * d, paint)
+                paint.color = 0xFF303034.toInt()
+                c.drawRoundRect(left - 6 * d, y - 6 * d, left + 8 * w + 6 * d, y + 102 * d, 10 * d, 10 * d, paint)
+                val sel = pickPunct(t)
+                paint.color = 0xFF4A4A50.toInt()
+                val sx = left + (sel % 8) * w
+                val sy = y + (sel / 8) * 48 * d
+                c.drawRoundRect(sx + d, sy + d, sx + w - d, sy + 47 * d, 7 * d, 7 * d, paint)
                 punct.forEachIndexed { i, ch ->
-                    text(c, ch.toString(), (i % 8 + .5f) * w, y + (i / 8 + .5f) * 48 * d, 22f,
-                        if (i == pickPunct(t)) accent else Color.WHITE)
+                    text(c, ch.toString(), left + (i % 8 + .5f) * w, y + (i / 8 + .5f) * 48 * d, 23f, Color.WHITE)
                 }
                 continue
             }
@@ -689,10 +750,12 @@ class KeysView(private val ime: Keyboard) : View(ime) {
             else { ime.type(item); mode = 0; later() }
         }
     }
+    private fun punctLeft(k: Key) = (k.rect.centerX() - 234 * d).coerceIn(6 * d, maxOf(6 * d, width - 294 * d))
+    /** Сразу выбрана запятая; палец вверх даёт верхний ряд, в стороны двигает выбор */
     private fun pickPunct(t: Touch): Int {
-        val top = t.key.rect.top - 96 * d
-        val row = if (t.py != 0f && t.py < top + 48 * d) 0 else 1
-        return row * 8 + (t.px * 8 / width).toInt().coerceIn(0, 7)
+        val row = if (t.py != 0f && t.py < t.key.rect.top - 12 * d) 0 else 1
+        val col = (6 + Math.round(t.dx / (28 * d))).coerceIn(0, 7)
+        return row * 8 + col
     }
 
     /** Как на iPhone: у границы букв выбираем ту, что продолжает слово */
