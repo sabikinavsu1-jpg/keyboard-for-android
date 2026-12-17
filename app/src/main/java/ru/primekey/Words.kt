@@ -7,7 +7,7 @@ import kotlin.math.ln
 class Words(c: Context, lang: String) {
     private val freq = HashMap<String, Int>(70000)
     private val prefix = HashMap<String, Int>(200000)
-    private val byFirst: Map<Char, List<String>>
+    private val byFirst = HashMap<Char, MutableList<String>>()
     private val near = HashMap<Char, String>()
 
     init {
@@ -26,7 +26,7 @@ class Words(c: Context, lang: String) {
                 }
             }
         }
-        byFirst = freq.keys.groupBy { it[0] }
+        for (w in freq.keys) byFirst.getOrPut(w[0]) { mutableListOf() }.add(w)
         val rows = if (lang == "ru") listOf("йцукенгшщзх", "фывапролджэ", "ячсмитьбю")
                    else listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
         val pos = HashMap<Char, Pair<Float, Int>>()
@@ -39,6 +39,19 @@ class Words(c: Context, lang: String) {
     }
 
     fun known(w: String) = w in freq
+
+    /** Слова пользователя: знакомые поднимаются выше, новые добавляются со второго раза */
+    fun learn(w: String, n: Int) {
+        if (w !in freq) {
+            if (n < 2) return
+            byFirst.getOrPut(w[0]) { mutableListOf() }.add(w)
+        }
+        freq[w] = (freq[w] ?: 0) + 300
+        for (i in 1..w.length) {
+            val s = w.substring(0, i)
+            prefix[s] = maxOf(prefix[s] ?: 0, freq.getValue(w))
+        }
+    }
 
     /** Насколько вероятно такое начало слова */
     fun chance(s: String): Float = ln((prefix[s] ?: 0) + 1f)

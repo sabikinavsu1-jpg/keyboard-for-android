@@ -2,6 +2,16 @@ package ru.primekey
 
 import android.content.ClipboardManager
 import android.content.Context
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.Translation
+import org.json.JSONObject
+import android.widget.OverScroller
+import android.speech.*
+import android.os.Bundle
+import android.content.pm.PackageManager
+import android.content.Intent
+import android.Manifest
 import android.content.SharedPreferences
 import android.graphics.*
 import android.inputmethodservice.InputMethodService
@@ -31,26 +41,121 @@ class Keyboard : InputMethodService() {
         Thread {
             for (l in listOf("ru", "en")) try {
                 val w = Words(this, l)
+                val user = json("user_$l")
+                user.keys().forEach { w.learn(it, user.getInt(it)) }
                 Handler(Looper.getMainLooper()).post { words[l] = w }
             } catch (_: Exception) {}
         }.start()
     }
     override fun onDestroy() {
         clip.removePrimaryClipChangedListener(clipListener)
+        speech?.destroy()
+        translators.values.forEach { it.close() }
         super.onDestroy()
     }
     private fun saveClip() {
         val c = clip.primaryClip ?: return
         if (c.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) return
         val t = c.getItemAt(0)?.text?.toString()?.take(2000) ?: return
-        if (t.isBlank()) return
-        prefs.edit().putString("clips", JSONArray((listOf(t) + clips()).distinct().take(4)).toString()).apply()
+        if (t.isBlank() || clips().firstOrNull() == t) return
+        store(listOf(t to System.currentTimeMillis()) + entries().filter { it.first != t })
     }
-    fun clips(): List<String> {
+    private fun entries(): List<Pair<String, Long>> {
         val a = JSONArray(prefs.getString("clips", "[]"))
-        return List(a.length()) { a.getString(it) }
+        val week = System.currentTimeMillis() - 7 * 86_400_000L
+        return List(a.length()) { a.optJSONObject(it) }.mapNotNull { o ->
+            o?.let { it.getString("t") to it.getLong("at") }
+        }.filter { it.second > week }
     }
-    fun clearClips() { prefs.edit().remove("clips").apply() }
+    private fun store(l: List<Pair<String, Long>>) {
+        val a = JSONArray()
+        l.take(50).forEach { a.put(JSONObject().put("t", it.first).put("at", it.second)) }
+        prefs.edit().putString("clips", a.toString()).apply()
+    }
+    fun clips() = entries().map { it.first }
+    fun removeClip(i: Int) = store(entries().filterIndexed { n, _ -> n != i })
+    fun clearClips() = store(emptyList())
+
+    private fun json(k: String) = JSONObject(prefs.getString(k, "{}")!!)
+    private fun before() = currentInputConnection?.getTextBeforeCursor(60, 0)?.toString() ?: ""
+    private fun learn(word: String, ru: Boolean) {
+        val w = word.lowercase()
+        val d = dict(ru) ?: return
+        if (w.length < 2 || !w.all { it.isLetter() }) return
+        val l = if (ru) "ru" else "en"
+        val user = json("user_$l")
+        val n = user.optInt(w) + 1
+        val edit = prefs.edit().putString("user_$l", user.put(w, n).toString())
+        d.learn(w, n)
+        val prev = before().trimEnd().dropLast(w.length).trimEnd().takeLastWhile { it.isLetter() }.lowercase()
+        if (prev.isNotEmpty()) {
+            val pairs = json("pairs")
+            val next = pairs.optJSONObject(prev) ?: JSONObject()
+            pairs.put(prev, next.put(w, next.optInt(w) + 1))
+            edit.putString("pairs", pairs.toString())
+        }
+        edit.apply()
+    }
+    private fun nextWords(): List<String> {
+        val t = before()
+        if (secret || !t.endsWith(" ")) return emptyList()
+        val next = json("pairs").optJSONObject(t.trimEnd().takeLastWhile { it.isLetter() }.lowercase()) ?: return emptyList()
+        return next.keys().asSequence().sortedByDescending { next.getInt(it) }.take(3).toList()
+    }
+
+    private val translators = HashMap<String, Translator>()
+    /** Офлайн-переводчик Google (ML Kit): модель скачивается один раз */
+    fun translate(to: String, done: (String, String?) -> Unit) {
+        val src = before500()
+        if (src.isBlank()) return done(src, "")
+        val t = translators.getOrPut(to) {
+            Translation.getClient(TranslatorOptions.Builder().setSourceLanguage("ru").setTargetLanguage(to).build())
+        }
+        t.downloadModelIfNeeded().onSuccessTask { _ -> t.translate(src) }
+            .addOnSuccessListener { if (src == before500()) done(src, it) }
+            .addOnFailureListener { done(src, null) }
+    }
+    private fun before500() = currentInputConnection?.getTextBeforeCursor(500, 0)?.toString() ?: ""
+    fun replace(src: String, out: String) {
+        if (src != before500()) return
+        currentInputConnection?.deleteSurroundingText(src.length, 0)
+        type(out)
+    }
+
+    private var speech: SpeechRecognizer? = null
+    fun listen(ru: Boolean, status: (String) -> Unit) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            startActivity(Intent(this, MainActivity::class.java).putExtra("mic", true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { status("Голосовой ввод недоступен"); return }
+        speech?.destroy()
+        speech = SpeechRecognizer.createSpeechRecognizer(this).also { r ->
+            r.setRecognitionListener(object : RecognitionListener {
+                private fun first(b: Bundle?) = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                override fun onPartialResults(b: Bundle?) { first(b)?.let { currentInputConnection?.setComposingText(it, 1) } }
+                override fun onResults(b: Bundle?) {
+                    first(b)?.let { type("$it ") }
+                    status("")
+                }
+                override fun onError(error: Int) {
+                    currentInputConnection?.finishComposingText()
+                    status("Не расслышал")
+                }
+                override fun onReadyForSpeech(params: Bundle?) = status("🎤 Говорите…")
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (ru) "ru-RU" else "en-US")
+                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true))
+        }
+    }
+    fun stopListening() { speech?.stopListening() }
 
     fun dict(ru: Boolean) = if (secret) null else words[if (ru) "ru" else "en"]
     fun word(): String = currentInputConnection?.getTextBeforeCursor(40, 0)?.toString()
@@ -59,13 +164,14 @@ class Keyboard : InputMethodService() {
         if (src.firstOrNull()?.isUpperCase() == true) w.replaceFirstChar { it.uppercase() } else w
     fun suggestions(ru: Boolean): List<String> {
         val w = word()
-        if (w.isEmpty()) return emptyList()
+        if (w.isEmpty()) return nextWords()
         return dict(ru)?.suggest(w.lowercase())?.map { cased(w, it) } ?: emptyList()
     }
     fun pick(s: String) {
         val w = word()
         currentInputConnection?.deleteSurroundingText(w.length, 0)
         type("$s ")
+        learn(s, s.any { it in 'а'..'я' || it in 'А'..'Я' })
     }
     /** Пробел или знак: сначала исправляем слово */
     fun separator(s: String, ru: Boolean) {
@@ -75,7 +181,10 @@ class Keyboard : InputMethodService() {
             currentInputConnection?.deleteSurroundingText(w.length, 0)
             type(fix + s)
             undo = w + s to fix + s
-        } else type(s)
+        } else {
+            type(s)
+            learn(w, ru)
+        }
     }
     fun backspace() {
         val u = undo
@@ -83,6 +192,9 @@ class Keyboard : InputMethodService() {
         if (u != null && currentInputConnection?.getTextBeforeCursor(u.second.length, 0)?.toString() == u.second) {
             currentInputConnection?.deleteSurroundingText(u.second.length, 0)
             currentInputConnection?.commitText(u.first, 1)
+            val typed = u.first.takeWhile { it.isLetter() }
+            val ru = typed.any { it in 'а'..'я' || it in 'А'..'Я' }
+            repeat(2) { learn(typed, ru) }
         } else delete()
     }
 
@@ -98,6 +210,7 @@ class Keyboard : InputMethodService() {
     }
     override fun onFinishInputView(finishing: Boolean) {
         keys?.stop()
+        speech?.cancel()
         Updater.auto(this)
     }
     fun type(s: String) { undo = null; currentInputConnection?.commitText(s, 1) }
@@ -112,6 +225,8 @@ class Key(val label: String, val weight: Float = 1f, val alt: String? = null) {
 
 class Touch(val key: Key, val x: Float) {
     var dx = 0f
+    var px = x
+    var py = 0f
     var long = false
     var done = false
     var task: Runnable? = null
@@ -124,7 +239,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val prefs = ime.getSharedPreferences("s", Context.MODE_PRIVATE)
-    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, k -> if (k != "checked") reload() }
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, k -> if (k != "checked" && k != "lang" && k != "clips" && k != "pairs" && !k.orEmpty().startsWith("user_")) reload() }
     private val touches = HashMap<Int, Touch>()
     private var rows = listOf<List<Key>>()
     private var ru = true
@@ -139,8 +254,40 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     private var appear = 1f
     private var last = 0L
     private var hints = listOf<String>()
-    private var clipboard = false
-    private val refresh = Runnable { hints = ime.suggestions(ru); invalidate() }
+    private var mode = 0 // 0 клавиши, 1 буфер, 2 смайлы, 3 математика
+    private var translating = false
+    private var source = ""
+    private var result = ""
+    private val langs = listOf("en", "de", "fr", "es", "it", "tr", "uk", "zh")
+    private val lang get() = langs[prefs.getInt("lang", 0)]
+    private val math = ("+ − × ÷ = ≠ ≈ ± √ ∛ ² ³ ⁴ ⁿ ⁻ ¹ ₁ ₂ ₃ ₄ ₙ ½ ⅓ ¼ ¾ / ^ ( ) [ ] { } | < > ≤ ≥ ° ℃ ℉ % ‰ " +
+        "π ∞ ∑ ∏ ∫ ∂ ∆ ∇ α β γ δ θ λ μ ρ σ φ ω Ω ∠ ⊥ ∥ △ ∼ ≅ → ⇒ ⇔ ↑ ↓ ∈ ∉ ⊂ ∪ ∩ ∅ ∀ ∃ ′ ″ · ⃗ sin cos tg ctg log ln lg lim").split(" ")
+    private val grid get() = if (mode == 3) math else emoji
+    private var status = ""
+    private var off = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var lastY = 0f
+    private var dragged = false
+    private var tracker: VelocityTracker? = null
+    private val scroller = OverScroller(ime)
+    private val emoji = ("😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 😌 😔 " +
+        "😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🥵 🥶 🥴 😵 🤯 🤠 🥳 😎 🤓 🧐 😕 😟 🙁 😮 😯 😲 😳 🥺 😦 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 " +
+        "😈 💀 💩 🤡 👻 👽 🤖 😺 🙈 🙉 🙊 👍 👎 👌 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ✋ 👋 💪 🙏 👏 🤝 👀 🔥 ✨ ⭐ 🎉 🎁 💯 ✅ ❌ ❗ ❓ 💤 " +
+        "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💔 💕 💖 💘 🌹 🌸 🌞 🌙 ⚡ ❄️ 🍕 🍔 🍟 🍓 🍎 🍌 🎂 ☕ 🍺 🚗 ✈️ 🏠 📱 💻 🎮 🎧 ⚽ 🐶 🐱 🐻 🐼 🦊").split(" ")
+    private val punct = ".,?!:;…—«»()\"-@#"
+    private val refresh = Runnable {
+        if (translating) {
+            result = ""
+            ime.translate(lang) { src, out ->
+                source = src
+                result = out ?: ""
+                status = if (out == null) "Нет модели: нужен интернет один раз" else ""
+                invalidate()
+            }
+        } else hints = ime.suggestions(ru)
+        invalidate()
+    }
     private fun later() { removeCallbacks(refresh); postDelayed(refresh, 60) }
     private val head get() = 40 * d
     private val repeat = object : Runnable {
@@ -160,7 +307,8 @@ class KeysView(private val ime: Keyboard) : View(ime) {
     fun start(numbers: Boolean, animate: Boolean) {
         stop()
         symbols = numbers
-        clipboard = false
+        mode = 0
+        status = ""
         hints = emptyList()
         later()
         if (animate) appear = 0f
@@ -259,27 +407,49 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
         paint.shader = null
 
-        text(c, "📋", 24 * d, head / 2, 18f, if (clipboard) accent else Color.WHITE)
-        if (!clipboard) {
-            val cell = (width - 48 * d) / 3
+        text(c, "📋", 20 * d, head / 2, 18f, if (mode == 1) accent else Color.WHITE)
+        text(c, "😊", 60 * d, head / 2, 18f, if (mode == 2) accent else Color.WHITE)
+        text(c, "√x", 100 * d, head / 2, 17f, if (mode == 3) accent else Color.WHITE)
+        text(c, "文A", 140 * d, head / 2, 15f, if (translating) accent else Color.WHITE)
+        if (mode != 0) {
+            text(c, "⌨", width * .6f, head / 2, 20f, accent)
+            text(c, if (mode == 1) "Очистить" else "⌫", width - 48 * d, head / 2, 15f, accent)
+            if (scroller.computeScrollOffset()) { off = scroller.currY.toFloat(); moving = true }
+            c.save()
+            c.clipRect(0f, head, width.toFloat(), height.toFloat() - paddingBottom)
+            c.translate(0f, head - off)
+            if (mode == 1) {
+                val items = ime.clips()
+                if (items.isEmpty()) text(c, "Буфер пуст", width / 2f, 60 * d, 16f, Color.GRAY)
+                items.forEachIndexed { i, item ->
+                    val y = i * 52 * d
+                    paint.color = 0x22FFFFFF
+                    c.drawRoundRect(8 * d, y + 3 * d, width - 8 * d, y + 49 * d, 14 * d, 14 * d, paint)
+                    val one = item.replace('\n', ' ')
+                    text(c, if (one.length > 32) one.take(32) + "…" else one, width / 2f - 16 * d, y + 26 * d, 15f, Color.WHITE)
+                    text(c, "✕", width - 32 * d, y + 26 * d, 16f, accent)
+                }
+            } else grid.forEachIndexed { i, e ->
+                text(c, e, (i % 8 + .5f) * width / 8, (i / 8 + .5f) * 48 * d, if (mode == 3) 21f else 26f, Color.WHITE)
+            }
+            c.restore()
+            if (moving) postInvalidateOnAnimation()
+            return
+        }
+        if (status.isNotEmpty()) text(c, status, (width + 160 * d) / 2, head / 2, 12f, accent)
+        else if (translating) {
+            text(c, "→" + lang.uppercase(), 182 * d, head / 2, 14f, accent)
+            val max = ((width / d - 210) / 8).toInt().coerceAtLeast(6)
+            val shown = if (result.length > max) result.take(max) + "…" else result
+            text(c, shown.ifEmpty { "Пиши по-русски" }, (width + 205 * d) / 2, head / 2, 14f, Color.WHITE)
+        } else {
+            val cell = (width - 160 * d) / 3
             hints.forEachIndexed { i, h ->
                 c.save()
-                c.clipRect(48 * d + i * cell, 0f, 48 * d + (i + 1) * cell, head)
-                text(c, h, 48 * d + (i + .5f) * cell, head / 2, 16f, if (i == 1) accent else Color.WHITE)
+                c.clipRect(160 * d + i * cell, 0f, 160 * d + (i + 1) * cell, head)
+                text(c, h, 160 * d + (i + .5f) * cell, head / 2, 16f, if (i == 1) accent else Color.WHITE)
                 c.restore()
             }
-        } else {
-            text(c, "Очистить", width - 48 * d, head / 2, 14f, accent)
-            val items = ime.clips()
-            val h = (height - paddingBottom - head) / 4
-            if (items.isEmpty()) text(c, "Буфер пуст", width / 2f, head + h, 16f, Color.GRAY)
-            items.forEachIndexed { i, item ->
-                paint.color = 0x22FFFFFF
-                c.drawRoundRect(8 * d, head + i * h + 4 * d, width - 8 * d, head + (i + 1) * h - 4 * d, 13 * d, 13 * d, paint)
-                val one = item.replace('\n', ' ')
-                text(c, if (one.length > 34) one.take(34) + "…" else one, width / 2f, head + (i + .5f) * h, 15f, Color.WHITE)
-            }
-            return
         }
 
         appear += (1f - appear) * ease
@@ -304,6 +474,7 @@ class KeysView(private val ime: Keyboard) : View(ime) {
 
             val ink = if (strong) 0xFF121019.toInt() else Color.WHITE
             if (k.label == " ") {
+                text(c, "🎤", r.right - 16 * d, r.centerY(), 12f, Color.WHITE)
                 c.save()
                 c.clipRect(r)
                 text(c, if (ru) "‹  Русский  ›" else "‹  English  ›", r.centerX() + (t?.dx ?: 0f) * 0.5f, r.centerY(), 14f, tint(ink, 190))
@@ -316,6 +487,17 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         }
         for (t in held) {
             val k = t.key
+            if (k.label == "." && t.long) {
+                val w = width / 8f
+                val y = k.rect.top - 96 * d
+                paint.color = 0xFF302A40.toInt()
+                c.drawRoundRect(0f, y, width.toFloat(), y + 96 * d, 16 * d, 16 * d, paint)
+                punct.forEachIndexed { i, ch ->
+                    text(c, ch.toString(), (i % 8 + .5f) * w, y + (i / 8 + .5f) * 48 * d, 22f,
+                        if (i == pickPunct(t)) accent else Color.WHITE)
+                }
+                continue
+            }
             if (k.alt == null && (k.label.length != 1 || k.label == " " || k.label in "⇧⌫↵")) continue
             val cx = k.rect.centerX().coerceIn(30 * d, width - 30 * d)
             val y = k.rect.top
@@ -335,36 +517,88 @@ class KeysView(private val ime: Keyboard) : View(ime) {
                 touches.values.toList().forEach { finish(it) }
                 val x = e.getX(i)
                 val y = e.getY(i)
-                if (y < head || clipboard) { panel(x, y); invalidate(); return true }
+                if (mode != 0 && y >= head) {
+                    scroller.forceFinished(true)
+                    downX = x; downY = y; lastY = y; dragged = false
+                    tracker = VelocityTracker.obtain().also { it.addMovement(e) }
+                    return true
+                }
+                if (y < head) { header(x); invalidate(); return true }
                 val k = hit(x, y) ?: return true
                 val t = Touch(k, e.getX(i))
                 touches[id] = t
                 if (prefs.getBoolean("vibro", true)) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 down(t)
             }
-            MotionEvent.ACTION_MOVE -> for (p in 0 until e.pointerCount) {
+            MotionEvent.ACTION_MOVE -> if (tracker != null) {
+                tracker?.addMovement(e)
+                if (abs(e.y - downY) > 8 * d) dragged = true
+                if (dragged) off = (off + lastY - e.y).coerceIn(0f, maxOff())
+                lastY = e.y
+            } else for (p in 0 until e.pointerCount) {
                 val t = touches[e.getPointerId(p)] ?: continue
                 t.dx = e.getX(p) - t.x
+                t.px = e.getX(p)
+                t.py = e.getY(p)
+                if (t.key.label == " " && !t.long && abs(t.dx) > 20 * d) t.task?.let { removeCallbacks(it) }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val v = tracker
+                if (v != null) {
+                    if (dragged) {
+                        v.computeCurrentVelocity(1000)
+                        scroller.fling(0, off.toInt(), 0, -v.yVelocity.toInt(), 0, 0, 0, maxOff().toInt())
+                    } else tap(downX, downY - head + off)
+                    v.recycle()
+                    tracker = null
+                }
                 touches.remove(id)?.let { finish(it) }
                 removeCallbacks(repeat)
             }
-            MotionEvent.ACTION_CANCEL -> stop()
+            MotionEvent.ACTION_CANCEL -> { tracker?.recycle(); tracker = null; stop() }
         }
         invalidate()
         return true
     }
 
-    private fun panel(x: Float, y: Float) {
-        if (y < head) {
-            if (x < 48 * d) clipboard = !clipboard
-            else if (clipboard) { if (x > width - 96 * d) ime.clearClips() }
-            else hints.getOrNull(((x - 48 * d) / ((width - 48 * d) / 3)).toInt())?.let { ime.pick(it); later() }
-        } else {
-            val h = (height - paddingBottom - head) / 4
-            ime.clips().getOrNull(((y - head) / h).toInt())?.let { ime.type(it); clipboard = false; later() }
+    private fun header(x: Float) {
+        val icon = (x / (40 * d)).toInt()
+        if (icon < 3 || (mode != 0 && x < width - 96 * d)) {
+            stop()
+            mode = if (icon < 3 && icon + 1 != mode) icon + 1 else 0
+            off = 0f
+            scroller.forceFinished(true)
+            later()
+        } else if (mode == 1) { ime.clearClips(); off = 0f }
+        else if (mode != 0) ime.backspace()
+        else if (icon == 3) {
+            translating = !translating
+            status = ""
+            later()
+        } else if (translating) {
+            if (x < 205 * d) prefs.edit().putInt("lang", (prefs.getInt("lang", 0) + 1) % langs.size).apply()
+            else if (result.isNotEmpty()) ime.replace(source, result)
+            status = ""
+            later()
+        } else hints.getOrNull(((x - 160 * d) / ((width - 160 * d) / 3)).toInt())?.let { ime.pick(it); later() }
+    }
+    private fun maxOff(): Float {
+        val all = if (mode == 1) ime.clips().size * 52 * d else (grid.size + 7) / 8 * 48 * d
+        return maxOf(0f, all - (height - paddingBottom - head))
+    }
+    private fun tap(x: Float, y: Float) {
+        if (mode != 1) grid.getOrNull((y / (48 * d)).toInt() * 8 + (x * 8 / width).toInt().coerceIn(0, 7))?.let { ime.type(it) }
+        else {
+            val i = (y / (52 * d)).toInt()
+            val item = ime.clips().getOrNull(i) ?: return
+            if (x > width - 60 * d) { ime.removeClip(i); off = off.coerceIn(0f, maxOff()) }
+            else { ime.type(item); mode = 0; later() }
         }
+    }
+    private fun pickPunct(t: Touch): Int {
+        val top = t.key.rect.top - 96 * d
+        val row = if (t.py != 0f && t.py < top + 48 * d) 0 else 1
+        return row * 8 + (t.px * 8 / width).toInt().coerceIn(0, 7)
     }
 
     /** Как на iPhone: у границы букв выбираем ту, что продолжает слово */
@@ -394,14 +628,15 @@ class KeysView(private val ime: Keyboard) : View(ime) {
             }
             "?123", "АБВ" -> { t.done = true; symbols = !symbols; build() }
             "🌐" -> { t.done = true; language(1f) }
-            else -> if (t.key.alt != null) {
+            else -> if (t.key.alt != null || t.key.label == " ") {
                 val task = Runnable {
                     t.long = true
                     performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    if (t.key.label == " ") ime.listen(ru) { status = it; invalidate() }
                     invalidate()
                 }
                 t.task = task
-                postDelayed(task, prefs.getInt("hold", 300).toLong())
+                postDelayed(task, prefs.getInt("hold", 300).toLong() + if (t.key.label == " ") 200 else 0)
             }
         }
     }
@@ -413,9 +648,9 @@ class KeysView(private val ime: Keyboard) : View(ime) {
         when (t.key.label) {
             "⌫", "⇧" -> {}
             "↵" -> ime.enter()
-            " " -> if (abs(t.dx) > 40 * d) language(if (t.dx < 0) 1f else -1f) else { ime.separator(" ", ru); later() }
+            " " -> if (t.long) ime.stopListening() else if (abs(t.dx) > 40 * d) language(if (t.dx < 0) 1f else -1f) else { ime.separator(" ", ru); later() }
             else -> {
-                val out = if (t.long) t.key.alt!! else shown(t.key)
+                val out = if (!t.long) shown(t.key) else if (t.key.label == ".") punct[pickPunct(t)].toString() else t.key.alt!!
                 if (out in listOf(",", ".", "?", "!")) ime.separator(out, ru) else ime.type(out)
                 later()
                 if (shift == 1) shift = 0

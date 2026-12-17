@@ -22,6 +22,7 @@ class MainActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         draw()
+        if (intent.getBooleanExtra("mic", false)) mic()
         if (packageManager.canRequestPackageInstalls()) Updater.check(this, false)
     }
 
@@ -67,6 +68,8 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun mic() = requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
+
     private fun draw() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(20), dp(16), dp(24)) }
         label(root, "AuraKey", 34f, accent)
@@ -105,6 +108,7 @@ class MainActivity : Activity() {
         button(setup, "Разрешить автообновление") {
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
         }
+        button(setup, "Разрешить микрофон") { mic() }
         button(setup, "Проверить обновление") { Updater.check(this, true) }
 
         setContentView(ScrollView(this).apply {

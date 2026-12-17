@@ -40,3 +40,5 @@ tasks.register("dictionary") {
     }
 }
 preBuild.dependsOn("dictionary")
+
+dependencies { implementation 'com.google.mlkit:translate:17.0.3' }
